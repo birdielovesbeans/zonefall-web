@@ -174,6 +174,14 @@ type FinisherState = {
   }>
 }
 
+type WolfPinState = {
+  pinnerId: string
+  eaterId: string
+  hits: number
+  goal: number
+  endAt: number
+}
+
 const bestSpeedrunStorageKey = 'zonefall-best-speedrun-ms'
 const runSaveStorageKey = 'last-crop-save'
 const maxActiveProjectiles = 64
@@ -548,7 +556,7 @@ app.innerHTML = `
         <button class="control-button" id="fullscreen-toggle">Fullscreen</button>
         <button class="control-button" id="restart-run">Restart Run</button>
       </div>
-      <p class="note">Controls: <strong>WASD</strong> move, <strong>mouse</strong> turn, <strong>hold left click</strong> fire, <strong>F</strong> fullscreen, <strong>1 2 3 4 5 6 7 8</strong> switch guns. On mobile, use the on-screen sticks and fire button.</p>
+      <p class="note">Controls: <strong>WASD</strong> move, <strong>mouse</strong> turn, <strong>hold left click</strong> fire, <strong>F</strong> fullscreen, <strong>1 2 3 4 5 6 7 8</strong> switch guns. On mobile, use the on-screen sticks and fire button. On controller, use <strong>left stick</strong> move, <strong>right stick</strong> aim, <strong>RT/RB/A</strong> fire, and <strong>D-pad left/right</strong> switch guns.</p>
     </aside>
   </div>
 `
@@ -676,7 +684,7 @@ class ZonefallScene extends Phaser.Scene {
   private tracers: ScreenTracer[] = []
   private wordBursts: WordBurst[] = []
   private wave = 1
-  private maxWaves = 8
+  private maxWaves = 5
   private salvage = 0
   private betweenWaves = false
   private missionOver = false
@@ -728,6 +736,11 @@ class ZonefallScene extends Phaser.Scene {
   private mobilePaused = false
   private lowGraphics = false
   private secretBossAwakened = false
+  private wolfPin: WolfPinState | null = null
+  private gamepadMove = { x: 0, y: 0 }
+  private gamepadLook = { x: 0, y: 0 }
+  private gamepadFiring = false
+  private previousGamepadButtons: boolean[] = []
 
   create() {
     this.graphics = this.add.graphics()
@@ -757,6 +770,10 @@ class ZonefallScene extends Phaser.Scene {
     })
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
       if (pointer.button !== 0) {
+        return
+      }
+
+      if (this.tryBreakWolfPin()) {
         return
       }
 
@@ -859,6 +876,8 @@ class ZonefallScene extends Phaser.Scene {
   update(time: number, delta: number) {
     const dt = delta / 1000
 
+    this.updateGamepadControls()
+
     if (this.finisher) {
       this.updateFinisher(delta)
       this.updateEffects(delta)
@@ -897,6 +916,7 @@ class ZonefallScene extends Phaser.Scene {
     this.handlePlayerFire(time)
     this.updateSupportFire(time)
     this.updateEnemies(time, dt)
+    this.updateWolfPin(time)
     this.updateProjectiles(delta)
     this.updatePickups(time)
     this.updateEffects(delta)
@@ -914,6 +934,11 @@ class ZonefallScene extends Phaser.Scene {
   public saveRun() {
     if (this.missionOver || this.finisher) {
       this.setMessage('Cannot save after the run has ended.')
+      return
+    }
+
+    if (this.wolfPin) {
+      this.setMessage('Cannot save while Twin Wolf Alpha has you pinned.')
       return
     }
 
@@ -995,6 +1020,7 @@ class ZonefallScene extends Phaser.Scene {
     this.mobileLookSensitivity = saveData.mobileLookSensitivity
     this.lowGraphics = saveData.lowGraphics
     this.secretBossAwakened = saveData.secretBossAwakened ?? false
+    this.wolfPin = null
     this.pendingLevelChoices = 0
     this.awaitingLevelChoice = false
     this.levelChoices = []
@@ -1062,6 +1088,11 @@ class ZonefallScene extends Phaser.Scene {
     this.mobileLook = { x: 0, y: 0 }
     this.mobilePaused = false
     this.secretBossAwakened = false
+    this.wolfPin = null
+    this.gamepadMove = { x: 0, y: 0 }
+    this.gamepadLook = { x: 0, y: 0 }
+    this.gamepadFiring = false
+    this.previousGamepadButtons = []
     this.damageBonus = 0
     this.cooldownMultiplier = 1
     this.supportDrones = this.runMode === 'speedrun' ? 1 : 2
@@ -1095,9 +1126,17 @@ class ZonefallScene extends Phaser.Scene {
 
   private updateTurning(delta: number) {
     const keyboardTurn = (this.cursors.right.isDown ? 1 : 0) - (this.cursors.left.isDown ? 1 : 0)
-    const turnSpeed = this.pointerTurn * 1.9 + keyboardTurn * 1.15 + this.mobileLook.x * 1.8 * this.mobileLookSensitivity
+    const turnSpeed =
+      this.pointerTurn * 1.9 +
+      keyboardTurn * 1.15 +
+      this.mobileLook.x * 1.8 * this.mobileLookSensitivity +
+      this.gamepadLook.x * 2.4
     this.player.angle = wrapAngle(this.player.angle + turnSpeed * (delta / 1000))
-    this.pointerPitch = Phaser.Math.Clamp(this.pointerPitch + this.mobileLook.y * (delta / 1000) * 1.3 * this.mobileLookSensitivity, -1, 1)
+    this.pointerPitch = Phaser.Math.Clamp(
+      this.pointerPitch + (this.mobileLook.y * this.mobileLookSensitivity + this.gamepadLook.y * 1.2) * (delta / 1000) * 1.3,
+      -1,
+      1,
+    )
   }
 
   private updateMovement(dt: number) {
@@ -1105,11 +1144,18 @@ class ZonefallScene extends Phaser.Scene {
       return
     }
 
+    if (this.wolfPin) {
+      this.footstepBob = Phaser.Math.Linear(this.footstepBob, 0, 0.24)
+      return
+    }
+
     const forwardInput =
       (this.keys.w.isDown || this.cursors.up.isDown ? 1 : 0) -
       (this.keys.s.isDown || this.cursors.down.isDown ? 1 : 0) +
-      this.mobileMove.y * this.mobileMoveSensitivity
-    const strafeInput = (this.keys.d.isDown ? 1 : 0) - (this.keys.a.isDown ? 1 : 0) + this.mobileMove.x * this.mobileMoveSensitivity
+      this.mobileMove.y * this.mobileMoveSensitivity +
+      this.gamepadMove.y
+    const strafeInput =
+      (this.keys.d.isDown ? 1 : 0) - (this.keys.a.isDown ? 1 : 0) + this.mobileMove.x * this.mobileMoveSensitivity + this.gamepadMove.x
     const moveLength = Math.hypot(forwardInput, strafeInput)
 
     if (moveLength === 0) {
@@ -1175,8 +1221,30 @@ class ZonefallScene extends Phaser.Scene {
     }
   }
 
+  private cycleWeapon(step: number) {
+    const unlocked = [
+      'pea-shooter',
+      'vine-rifle',
+      'seed-shotgun',
+      'surekin',
+      'burst-bloom',
+      'rail-thorn',
+      'bramble-smg',
+      'sap-cannon',
+    ].filter((weapon): weapon is WeaponKey => this.unlockedWeapons.has(weapon as WeaponKey))
+
+    if (unlocked.length <= 1) {
+      return
+    }
+
+    const currentIndex = Math.max(0, unlocked.indexOf(this.currentWeapon))
+    const nextIndex = (currentIndex + step + unlocked.length) % unlocked.length
+    this.currentWeapon = unlocked[nextIndex]
+    this.setMessage(`${weaponStats[this.currentWeapon].label} equipped.`)
+  }
+
   private handlePlayerFire(time: number) {
-    if (!this.firing || !this.player.alive) {
+    if ((!this.firing && !this.gamepadFiring) || !this.player.alive || this.wolfPin) {
       return
     }
 
@@ -1302,6 +1370,24 @@ class ZonefallScene extends Phaser.Scene {
       let moveSpeed = enemy.speed * (nearBanner ? 1.18 : 1)
       const effectiveCooldown = enemy.fireCooldown * (nearBanner ? 0.8 : 1)
 
+      if (this.wolfPin && enemy.pattern === 'worm') {
+        if (enemy.id === this.wolfPin.pinnerId) {
+          enemy.x = this.player.x + Math.cos(this.player.angle + Math.PI * 0.2) * 36
+          enemy.y = this.player.y + Math.sin(this.player.angle + Math.PI * 0.2) * 36
+          enemy.telegraphUntil = time + 120
+          return
+        }
+
+        if (enemy.id === this.wolfPin.eaterId) {
+          const lungeX = this.player.x + Math.cos(angleToPlayer) * 84
+          const lungeY = this.player.y + Math.sin(angleToPlayer) * 84
+          enemy.x = clampWorld(Phaser.Math.Linear(enemy.x, lungeX, dt * 1.8))
+          enemy.y = clampWorld(Phaser.Math.Linear(enemy.y, lungeY, dt * 1.8))
+          enemy.telegraphUntil = time + 120
+          return
+        }
+      }
+
       if (enemy.pattern === 'brute' && time > enemy.specialAt && distance < 560) {
         enemy.specialAt = time + 3400
         enemy.telegraphUntil = time + 750
@@ -1334,7 +1420,38 @@ class ZonefallScene extends Phaser.Scene {
         this.playTelegraphSound(320, 0.03, 0.16)
         this.spawnWorkerWasps(enemy, 2)
         this.spawnWaspFan(enemy)
-        this.setMessage('Hive Queen releases a brood swarm.')
+        this.setMessage('Wasp Queen releases a brood swarm.')
+      }
+
+      if (enemy.pattern === 'worm' && enemy.bossCore && time > enemy.specialAt) {
+        const partner = this.enemies.find((unit) => unit.alive && unit.pattern === 'worm' && unit.id !== enemy.id && unit.bossCore)
+        const shouldPin = enemy.name === 'Twin Wolf Alpha' && partner && !this.wolfPin && distance < 190
+
+        if (shouldPin) {
+          enemy.specialAt = time + 3600
+          enemy.telegraphUntil = time + 620
+          partner.telegraphUntil = time + 620
+          this.playTelegraphSound(110, 0.05, 0.24)
+          this.setMessage('Twin Wolf Alpha leaps to pin you. Mash click, tap, or controller buttons to break free.')
+          this.time.delayedCall(620, () => {
+            if (
+              !this.wolfPin &&
+              enemy.alive &&
+              partner.alive &&
+              this.player.alive &&
+              !this.finisher &&
+              distanceBetween(enemy.x, enemy.y, this.player.x, this.player.y) < 210
+            ) {
+              this.startWolfPin(enemy, partner)
+            }
+          })
+        } else {
+          enemy.specialAt = time + 2600
+          enemy.telegraphUntil = time + 560
+          enemy.dashUntil = time + 440
+          this.playTelegraphSound(150, 0.032, 0.22)
+          this.setMessage(`${enemy.name} snaps into a full charge.`)
+        }
       }
 
       if (enemy.pattern === 'banner' && time > enemy.specialAt) {
@@ -1443,7 +1560,7 @@ class ZonefallScene extends Phaser.Scene {
         enemy.y = realMirrorBoss.y + Math.sin(orbitAngle) * orbitRadius * 0.65
       } else {
         if (enemy.dashUntil > time) {
-          moveSpeed *= enemy.pattern === 'harvester' ? 2.5 : enemy.pattern === 'combined' ? 2.7 : 2.1
+          moveSpeed *= enemy.pattern === 'harvester' ? 2.5 : enemy.pattern === 'combined' ? 2.7 : enemy.pattern === 'worm' ? 3 : 2.1
         }
 
         if (distance > enemy.preferredRange) {
@@ -1454,7 +1571,7 @@ class ZonefallScene extends Phaser.Scene {
           velocityY -= Math.sin(angleToPlayer) * moveSpeed * 0.65
         }
 
-        if (enemy.pattern !== 'brute' && enemy.pattern !== 'shield') {
+        if (enemy.pattern !== 'brute' && enemy.pattern !== 'shield' && enemy.pattern !== 'worm') {
           const strafeDirection = Math.sin(time * 0.0012 + enemy.bobOffset) > 0 ? 1 : -1
           velocityX += Math.cos(lateralAngle) * moveSpeed * 0.38 * strafeDirection
           velocityY += Math.sin(lateralAngle) * moveSpeed * 0.38 * strafeDirection
@@ -1486,11 +1603,17 @@ class ZonefallScene extends Phaser.Scene {
           velocityY += Math.sin(lateralAngle) * moveSpeed * 0.58 * weave
         }
 
+        if (enemy.pattern === 'worm') {
+          const packDrift = enemy.name.endsWith('Alpha') ? 1 : -1
+          velocityX += Math.cos(lateralAngle) * moveSpeed * 0.16 * packDrift
+          velocityY += Math.sin(lateralAngle) * moveSpeed * 0.16 * packDrift
+        }
+
         enemy.x = clampWorld(enemy.x + velocityX * dt)
         enemy.y = clampWorld(enemy.y + velocityY * dt)
       }
 
-      if (distance < 82 && time - enemy.lastContactAt > 540) {
+      if (distance < 82 && time - enemy.lastContactAt > 540 && (!this.wolfPin || enemy.pattern !== 'worm')) {
         enemy.lastContactAt = time
         this.damagePlayer(enemy.pattern === 'harvester' ? enemy.damage + 4 : enemy.pattern === 'tick' ? enemy.damage + 5 : enemy.damage, enemy)
         this.damageFlash = 1
@@ -1620,6 +1743,9 @@ class ZonefallScene extends Phaser.Scene {
           burstDamage: 6,
         })
         this.playHitSound(250, 0.03)
+        break
+      }
+      case 'worm': {
         break
       }
       default: {
@@ -1895,11 +2021,6 @@ class ZonefallScene extends Phaser.Scene {
     }
 
     if (this.wave >= this.maxWaves) {
-      if (!this.secretBossAwakened) {
-        this.awakenSecretBoss()
-        return
-      }
-
       this.endMission(true)
       return
     }
@@ -2058,7 +2179,7 @@ class ZonefallScene extends Phaser.Scene {
       this.spawnBurrowTicks(1)
     }
 
-    if (wave >= 6) {
+    if (wave >= 5) {
       this.spawnVineBinders(1)
     }
 
@@ -2070,97 +2191,75 @@ class ZonefallScene extends Phaser.Scene {
       this.pendingWaveWeaponFinds.add('bramble-smg')
     }
 
-    if (wave >= 6 && !this.unlockedWeapons.has('sap-cannon')) {
+    if (wave >= 5 && !this.unlockedWeapons.has('sap-cannon')) {
       this.pendingWaveWeaponFinds.add('sap-cannon')
     }
 
     if (wave === 2) {
-      this.spawnMirrorBloom()
-      this.setMessage('Boss wave: Prism Bloom has split the horizon.')
+      this.spawnRustBrute()
+      this.spawnBannerHornets(1)
+      this.setMessage('Boss wave: Rust Brute slams into the lane.')
     } else if (wave === 3) {
       this.spawnWaspQueen()
-      this.setMessage('Boss wave: Hive Queen is driving brood wasps into your lane.')
+      this.spawnShieldBugs(1)
+      this.setMessage('Boss wave: Wasp Queen drives the swarm straight at you.')
     } else if (wave === 4) {
-      this.spawnHarvesterPrime()
-      this.setMessage('Boss wave: Harvester Prime is reaching for your seeds.')
+      this.spawnTwinWolves()
+      this.spawnBurrowTicks(1)
+      this.setMessage('Boss wave: Twin Wolf Alpha and Twin Wolf Beta start the hunt.')
     } else if (wave === 5) {
-      this.spawnSporespikeMatron()
-      this.setMessage('Boss wave: Spore Matriarch is seeding the lane.')
-    } else if (wave === 6) {
-      this.spawnRustBrute()
+      this.spawnGhostRig()
       this.spawnBannerHornets(2)
-      this.spawnGlassMantises(1)
-      this.setMessage('Wave 6: Chitin Brute advances with swarm support.')
-    } else if (wave === 7) {
-      this.spawnRustBrute()
       this.spawnShieldBugs(3)
       this.spawnGlassMantises(2)
       this.spawnVineBinders(1)
-      this.setMessage('Wave 7: Chitin Brute returns with sentinels, wardens, and snipers.')
-    } else if (wave === 8) {
-      this.spawnGhostRig()
-      this.spawnBannerHornets(2)
-      this.spawnShieldBugs(2)
-      this.setMessage('Final wave: Iron Reaper arrives as the last hard boss.')
+      this.setMessage('Final wave: Iron Reaper pulls the lane into its graveyard.')
     } else {
       this.setMessage(`Wave ${wave} incoming. Alien signatures are closing in.`)
     }
   }
 
-  private spawnMirrorBloom() {
-    const boss = this.createBoss({
-      name: 'Prism Bloom',
-      pattern: 'mirror',
-      x: 0,
-      y: -780,
-      hp: 220,
-      speed: 100,
-      preferredRange: 470,
-      fireCooldown: 930,
-      damage: 12,
-      bounty: 45,
-      color: 0xe8a7ff,
-      accentColor: 0xffedff,
-      size: 1.25,
+  private spawnTwinWolves() {
+    const alpha = this.createBoss({
+      name: 'Twin Wolf Alpha',
+      pattern: 'worm',
+      x: -220,
+      y: -860,
+      hp: 260,
+      speed: 136,
+      preferredRange: 130,
+      fireCooldown: 99999,
+      damage: 18,
+      bounty: 40,
+      color: 0x8e6a56,
+      accentColor: 0xffe1c7,
+      size: 1.22,
+      finisher: 'eaten',
     })
-    boss.specialAt = 1900
-    this.enemies.push(boss)
-
-    for (let index = 0; index < 3; index += 1) {
-      const angle = (Math.PI * 2 * index) / 3
-      this.enemies.push({
-        id: `enemy-${this.enemySerial++}`,
-        kind: 'decoy',
-        pattern: 'mirror',
-        name: 'Prism Bloom Echo',
-        x: boss.x + Math.cos(angle) * 160,
-        y: boss.y + Math.sin(angle) * 120,
-        hp: 26,
-        maxHp: 26,
-        speed: 0,
-        preferredRange: 420,
-        fireCooldown: 1250,
-        damage: 0,
-        bounty: 0,
-        color: 0xd884ff,
-        accentColor: 0xf7e7ff,
-        size: 1,
-        alive: true,
-        lastShotAt: 0,
-        lastContactAt: 0,
-        specialAt: 0,
-        dashUntil: 0,
-        telegraphUntil: 0,
-        hurtFlash: 0,
-        bobOffset: index + 0.6,
-        bossCore: false,
-      })
-    }
+    const beta = this.createBoss({
+      name: 'Twin Wolf Beta',
+      pattern: 'worm',
+      x: 220,
+      y: -860,
+      hp: 240,
+      speed: 148,
+      preferredRange: 150,
+      fireCooldown: 99999,
+      damage: 16,
+      bounty: 40,
+      color: 0x5f4b47,
+      accentColor: 0xffcfa6,
+      size: 1.14,
+      finisher: 'eaten',
+    })
+    alpha.specialAt = 1300
+    beta.specialAt = 1700
+    this.enemies.push(alpha, beta)
   }
 
   private spawnWaspQueen() {
     const boss = this.createBoss({
-      name: 'Hive Queen',
+      name: 'Wasp Queen',
       pattern: 'wasp',
       x: 0,
       y: -860,
@@ -2199,13 +2298,14 @@ class ZonefallScene extends Phaser.Scene {
       finisher: 'splatted',
     })
     boss.specialAt = 1500
+    boss.phase = 0
     this.enemies.push(boss)
   }
 
   private spawnRustBrute() {
     this.enemies.push(
       this.createBoss({
-        name: 'Chitin Brute',
+        name: 'Rust Brute',
         pattern: 'brute',
         x: 180,
         y: -820,
@@ -2429,47 +2529,6 @@ class ZonefallScene extends Phaser.Scene {
     }
   }
 
-  private spawnHarvesterPrime() {
-    this.enemies.push(
-      this.createBoss({
-        name: 'Reaper Stalker',
-        pattern: 'harvester',
-        x: -220,
-        y: -840,
-        hp: 310,
-        speed: 94,
-        preferredRange: 260,
-        fireCooldown: 560,
-        damage: 16,
-        bounty: 55,
-        color: 0x91ba56,
-        accentColor: 0xe6f2a8,
-        size: 1.45,
-        finisher: 'harvested',
-      }),
-    )
-  }
-
-  private spawnSporespikeMatron() {
-    const boss = this.createBoss({
-      name: 'Spore Matriarch',
-      pattern: 'spore',
-      x: 0,
-      y: -900,
-      hp: 360,
-      speed: 82,
-      preferredRange: 540,
-      fireCooldown: 980,
-      damage: 14,
-      bounty: 65,
-      color: 0xffca6e,
-      accentColor: 0xfff0c3,
-      size: 1.55,
-      weaponDrop: 'seed-shotgun',
-    })
-    this.enemies.push(boss)
-  }
-
   private spawnRebels(count: number) {
     for (let index = 0; index < count; index += 1) {
       const angle = Phaser.Math.FloatBetween(-Math.PI, Math.PI)
@@ -2504,29 +2563,12 @@ class ZonefallScene extends Phaser.Scene {
     }
   }
 
-  private awakenSecretBoss() {
-    this.secretBossAwakened = true
-    this.betweenWaves = true
-    this.projectiles = []
-    this.screenShake = 18
-    this.setMessage('The lane goes quiet. Nothing leaves.')
-    this.time.delayedCall(900, () => {
-      if (this.missionOver || this.finisher || this.enemies.some((enemy) => enemy.alive)) {
-        return
-      }
-
-      this.spawnCombinedOne()
-      this.betweenWaves = false
-      this.setMessage('No warning. The Combined One steps out wearing every enemy at once.')
-    })
-  }
-
-  private spawnCombinedOne() {
+  private spawnCombinedOneAt(x: number, y: number) {
     const boss = this.createBoss({
       name: 'The Combined One',
       pattern: 'combined',
-      x: 0,
-      y: -980,
+      x,
+      y,
       hp: 760,
       speed: 118,
       preferredRange: 430,
@@ -2557,7 +2599,7 @@ class ZonefallScene extends Phaser.Scene {
     color: number
     accentColor: number
     size: number
-      finisher?: 'harvested' | 'stung' | 'splatted' | 'absorbed'
+      finisher?: 'harvested' | 'stung' | 'splatted' | 'eaten' | 'absorbed'
       weaponDrop?: WeaponKey
   }) {
     const boss: EnemyUnit = {
@@ -2643,6 +2685,11 @@ class ZonefallScene extends Phaser.Scene {
 
     enemy.hp = Math.max(enemy.hp - amount, 0)
     enemy.hurtFlash = 1
+
+    if (enemy.pattern === 'ghost' && enemy.bossCore && !this.secretBossAwakened && enemy.hp > 0 && enemy.hp <= enemy.maxHp * 0.18) {
+      this.triggerIronReaperReveal(enemy)
+      return
+    }
 
     if (!silent) {
       this.playHitSound(enemy.kind === 'boss' ? 500 : 720, enemy.kind === 'boss' ? 0.03 : 0.018)
@@ -2780,6 +2827,24 @@ class ZonefallScene extends Phaser.Scene {
     this.setMessage(`${enemy.name} breaks into ${nextStage === 1 ? 'a harder phase' : 'its last phase'}.`)
   }
 
+  private triggerIronReaperReveal(enemy: EnemyUnit) {
+    this.secretBossAwakened = true
+    enemy.alive = false
+    enemy.hp = 0
+    this.screenShake = Math.max(this.screenShake, 24)
+    this.spawnImpactParticles(enemy.x, enemy.y, 0xf7fbff, this.lowGraphics ? 8 : 18)
+    this.spawnImpactParticles(enemy.x, enemy.y, 0xb62525, this.lowGraphics ? 6 : 14)
+    this.spawnRadialBurst(enemy.x, enemy.y, this.lowGraphics ? 6 : 12, 320, 0xf7fbff, 0, 8, enemy.id)
+    this.playTelegraphSound(80, 0.06, 0.32)
+    this.playExplosionSound(0.08, 60, 0.3)
+    const projection = this.projectWorld(enemy.x, enemy.y, enemy.size)
+    if (projection) {
+      this.spawnWordBurst('UNSEALED', projection.screenX, projection.feetY - projection.height * 0.82, '#fff1d6')
+    }
+    this.setMessage('Iron Reaper rips open its ribcage. The Combined One crawls out to protect it.')
+    this.spawnCombinedOneAt(enemy.x, enemy.y - 40)
+  }
+
   private getDamageAgainstEnemy(enemy: EnemyUnit | undefined, amount: number) {
     if (!enemy) {
       return amount
@@ -2833,7 +2898,30 @@ class ZonefallScene extends Phaser.Scene {
       return
     }
 
+    if (enemy?.finisher === 'eaten' || enemy?.pattern === 'worm') {
+      this.startWolfFinisher(enemy)
+      return
+    }
+
     this.endMission(false)
+  }
+
+  private startWolfFinisher(enemy: EnemyUnit) {
+    deathTitleEl.textContent = 'EATEN ALIVE'
+    deathSubtitleEl.textContent = 'One wolf held you down while the other went for the throat.'
+    deathBannerEl.classList.remove('hidden')
+    deathBannerEl.classList.add('live')
+    this.finisher = {
+      kind: 'eaten',
+      enemyName: enemy.name,
+      elapsed: 0,
+      duration: 2400,
+      possession: 0,
+      seeds: [],
+    }
+    this.setMessage('The pack closes in.')
+    this.playTelegraphSound(70, 0.05, 0.18)
+    this.playExplosionSound(0.06, 90, 0.22)
   }
 
   private startHarvesterFinisher(enemy: EnemyUnit) {
@@ -3357,6 +3445,17 @@ class ZonefallScene extends Phaser.Scene {
       this.graphics.fillTriangle(x - bodyWidth * 0.22, feetY - bodyHeight * 0.96 + bob, x - bodyWidth * 0.42, feetY - bodyHeight * 0.86 + bob, x - bodyWidth * 0.18, feetY - bodyHeight * 0.82 + bob)
     }
 
+    if (enemy.pattern === 'worm') {
+      this.graphics.fillStyle(enemy.accentColor, 0.76)
+      this.graphics.fillTriangle(x - bodyWidth * 0.18, feetY - bodyHeight * 1.04 + bob, x - bodyWidth * 0.34, feetY - bodyHeight * 1.22 + bob, x - bodyWidth * 0.06, feetY - bodyHeight * 1.08 + bob)
+      this.graphics.fillTriangle(x + bodyWidth * 0.18, feetY - bodyHeight * 1.04 + bob, x + bodyWidth * 0.34, feetY - bodyHeight * 1.22 + bob, x + bodyWidth * 0.06, feetY - bodyHeight * 1.08 + bob)
+      this.graphics.fillStyle(0x1f1714, 0.9)
+      this.graphics.fillEllipse(x, feetY - bodyHeight * 0.74 + bob, bodyWidth * 0.36, bodyHeight * 0.16)
+      this.graphics.fillStyle(0xffffff, 0.88)
+      this.graphics.fillTriangle(x - bodyWidth * 0.14, feetY - bodyHeight * 0.7 + bob, x - bodyWidth * 0.06, feetY - bodyHeight * 0.6 + bob, x - bodyWidth * 0.02, feetY - bodyHeight * 0.74 + bob)
+      this.graphics.fillTriangle(x + bodyWidth * 0.14, feetY - bodyHeight * 0.7 + bob, x + bodyWidth * 0.06, feetY - bodyHeight * 0.6 + bob, x + bodyWidth * 0.02, feetY - bodyHeight * 0.74 + bob)
+    }
+
     if (enemy.pattern === 'combined') {
       this.graphics.lineStyle(Math.max(2, bodyWidth * 0.04), 0xffefcf, 0.9)
       this.graphics.strokeEllipse(x, feetY - bodyHeight * 0.82 + bob, bodyWidth * 0.82, bodyHeight * 0.42)
@@ -3571,7 +3670,48 @@ class ZonefallScene extends Phaser.Scene {
       return
     }
 
+    if (this.finisher.kind === 'eaten') {
+      this.drawWolfFinisher(viewHorizon)
+      return
+    }
+
     this.drawHarvesterFinisher(viewHorizon)
+  }
+
+  private drawWolfFinisher(viewHorizon: number) {
+    if (!this.finisher) {
+      return
+    }
+
+    const progress = Phaser.Math.Clamp(this.finisher.elapsed / this.finisher.duration, 0, 1)
+    const lunge = Phaser.Math.Easing.Cubic.In(progress)
+    const jawOpen = Phaser.Math.Clamp((progress - 0.18) / 0.32, 0, 1)
+    const faceY = viewHorizon + 230 + lunge * 120
+
+    this.graphics.fillStyle(0x000000, 0.34 + progress * 0.38)
+    this.graphics.fillRect(0, 0, gameWidth, gameHeight)
+
+    ;[-1, 1].forEach((side, index) => {
+      const faceX = gameWidth * 0.5 + side * (190 - lunge * 120)
+      const furColor = index === 0 ? 0x8e6a56 : 0x5f4b47
+      this.graphics.fillStyle(furColor, 0.96)
+      this.graphics.fillEllipse(faceX, faceY, 280, 230)
+      this.graphics.fillTriangle(faceX - 80, faceY - 60, faceX - 120, faceY - 180, faceX - 16, faceY - 100)
+      this.graphics.fillTriangle(faceX + 80, faceY - 60, faceX + 120, faceY - 180, faceX + 16, faceY - 100)
+      this.graphics.fillStyle(0xffe1c7, 0.9)
+      this.graphics.fillCircle(faceX - 48, faceY - 36, 16)
+      this.graphics.fillCircle(faceX + 48, faceY - 36, 16)
+      this.graphics.fillStyle(0x120d0c, 0.96)
+      this.graphics.fillCircle(faceX - 48, faceY - 36, 7)
+      this.graphics.fillCircle(faceX + 48, faceY - 36, 7)
+      this.graphics.fillStyle(0xf3d8bf, 0.94)
+      this.graphics.fillEllipse(faceX, faceY + 10, 112, 80)
+      this.graphics.fillStyle(0x1a100d, 0.96)
+      this.graphics.fillEllipse(faceX, faceY + 4, 26, 18)
+      this.graphics.fillStyle(0xffffff, 0.95)
+      this.graphics.fillTriangle(faceX - 34, faceY + 26, faceX - 16, faceY + 26 + jawOpen * 40, faceX - 24, faceY + 62)
+      this.graphics.fillTriangle(faceX + 34, faceY + 26, faceX + 16, faceY + 26 + jawOpen * 40, faceX + 24, faceY + 62)
+    })
   }
 
   private drawCombinedFinisher(viewHorizon: number) {
@@ -4003,6 +4143,11 @@ class ZonefallScene extends Phaser.Scene {
 
     mobileFireEl.addEventListener('touchstart', (event) => {
       event.preventDefault()
+
+      if (this.tryBreakWolfPin()) {
+        return
+      }
+
       this.ensureAudio()
       this.firing = true
     })
@@ -4022,6 +4167,104 @@ class ZonefallScene extends Phaser.Scene {
 
   private getSurekinWord() {
     return surekinWordAtLevel(this.surekinLevel)
+  }
+
+  private updateGamepadControls() {
+    const gamepad = navigator.getGamepads?.()[0]
+    if (!gamepad) {
+      this.gamepadMove = { x: 0, y: 0 }
+      this.gamepadLook = { x: 0, y: 0 }
+      this.gamepadFiring = false
+      this.previousGamepadButtons = []
+      return
+    }
+
+    this.gamepadMove = {
+      x: normalizeStick(gamepad.axes[0] ?? 0, 0.18),
+      y: normalizeStick((gamepad.axes[1] ?? 0) * -1, 0.18),
+    }
+    this.gamepadLook = {
+      x: normalizeStick(gamepad.axes[2] ?? 0, 0.16),
+      y: normalizeStick(gamepad.axes[3] ?? 0, 0.16),
+    }
+
+    const pressedButtons = gamepad.buttons.map((button) => button.pressed)
+    const justPressed = (index: number) => pressedButtons[index] && !this.previousGamepadButtons[index]
+
+    if (justPressed(14)) {
+      this.cycleWeapon(-1)
+    }
+
+    if (justPressed(15)) {
+      this.cycleWeapon(1)
+    }
+
+    if (this.wolfPin && [0, 1, 2, 3, 4, 5, 6, 7].some((index) => justPressed(index))) {
+      this.tryBreakWolfPin()
+    }
+
+    this.gamepadFiring = Boolean(gamepad.buttons[7]?.pressed || gamepad.buttons[5]?.pressed || gamepad.buttons[0]?.pressed)
+    this.previousGamepadButtons = pressedButtons
+  }
+
+  private startWolfPin(pinner: EnemyUnit, eater: EnemyUnit) {
+    this.wolfPin = {
+      pinnerId: pinner.id,
+      eaterId: eater.id,
+      hits: 0,
+      goal: 12,
+      endAt: this.time.now + 2100,
+    }
+    this.firing = false
+    this.gamepadFiring = false
+    this.setMessage('Pinned down. Mash click, tap, or controller buttons to break free before the other wolf eats you.')
+  }
+
+  private tryBreakWolfPin() {
+    if (!this.wolfPin) {
+      return false
+    }
+
+    this.wolfPin.hits += 1
+    this.playHitSound(240 + this.wolfPin.hits * 20, 0.012)
+
+    if (this.wolfPin.hits >= this.wolfPin.goal) {
+      this.releaseWolfPin(true)
+      return true
+    }
+
+    const remaining = this.wolfPin.goal - this.wolfPin.hits
+    this.setMessage(`Pinned down. ${remaining} more fast hits to break free.`)
+    return true
+  }
+
+  private releaseWolfPin(escaped: boolean) {
+    this.wolfPin = null
+    this.screenShake = Math.max(this.screenShake, escaped ? 10 : 18)
+    if (escaped) {
+      this.spawnImpactParticles(this.player.x, this.player.y, 0xffdfb6, this.lowGraphics ? 4 : 10)
+      this.spawnWordBurst('FREE', gameWidth * 0.5, gameHeight * 0.48, '#fff1d6')
+      this.setMessage('You kicked free from the wolf pin.')
+    }
+  }
+
+  private updateWolfPin(time: number) {
+    if (!this.wolfPin) {
+      return
+    }
+
+    const pinner = this.enemies.find((enemy) => enemy.alive && enemy.id === this.wolfPin?.pinnerId)
+    const eater = this.enemies.find((enemy) => enemy.alive && enemy.id === this.wolfPin?.eaterId)
+
+    if (!pinner || !eater || !this.player.alive) {
+      this.releaseWolfPin(true)
+      return
+    }
+
+    if (time >= this.wolfPin.endAt) {
+      this.wolfPin = null
+      this.damagePlayer(this.player.maxHp * 4, eater)
+    }
   }
 
   private chainLanternDamage(primary: EnemyUnit) {
