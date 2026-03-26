@@ -281,6 +281,7 @@ const tutorialSeenStorageKey = 'zonefall-tutorial-seen'
 const nightmareAchievementStorageKey = 'zonefall-nightmare-pro-tomato'
 const peaceAchievementStorageKey = 'zonefall-peace-ending'
 const powerAchievementStorageKey = 'zonefall-power-ending'
+const appBaseUrl = import.meta.env.BASE_URL
 const maxActiveProjectiles = 64
 const maxActiveEnemies = 22
 
@@ -1313,7 +1314,7 @@ class ZonefallScene extends Phaser.Scene {
     this.unlockedPeaceAchievement = this.readEndingAchievement(peaceAchievementStorageKey)
     this.unlockedPowerAchievement = this.readEndingAchievement(powerAchievementStorageKey)
     if ('serviceWorker' in navigator) {
-      void navigator.serviceWorker.register('/sw.js')
+      void navigator.serviceWorker.register(`${appBaseUrl}sw.js`)
     }
     upgradeButtons.forEach((button) => {
       button.addEventListener('click', () => {
