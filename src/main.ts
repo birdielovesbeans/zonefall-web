@@ -636,6 +636,7 @@ const app = must<HTMLDivElement>('#app')
 
 app.innerHTML = `
   <div class="shell">
+    <a class="back-home" href="../birdie-browser/index.html">Back to BB</a>
     <section class="hero-panel">
       <div class="brand-row">
         <div class="mini-crop-logo" aria-hidden="true">
@@ -1141,6 +1142,10 @@ async function toggleFullscreen() {
   await document.documentElement.requestFullscreen()
 }
 
+function openVideoLab() {
+  window.location.href = '../game-prodotypes/index.html'
+}
+
 class ZonefallScene extends Phaser.Scene {
   private graphics!: Phaser.GameObjects.Graphics
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys
@@ -1452,6 +1457,10 @@ class ZonefallScene extends Phaser.Scene {
       this.lowGraphics = !this.lowGraphics
       this.refreshMobileSettingsUi()
       this.setMessage(this.lowGraphics ? 'Low graphics mode enabled.' : 'Low graphics mode disabled.')
+    })
+
+    this.keys.two.on('down', () => {
+      openVideoLab()
     })
 
     this.resetRunState()
